@@ -97,6 +97,7 @@ class GameState {
     this.turnTimerInterval = null;
     this._turnDeadline = null;
     this._nextHandTimer = null;
+    this._handOver = false;
     this._chat = null;
     this._myHoleCards = null;
     this._winnerIds = new Set();
@@ -115,7 +116,13 @@ class GameState {
     const dealerSeat = this.state?.dealer_seat;
     this.state = payload;
     if (payload.dealer_seat == null && dealerSeat != null) this.state.dealer_seat = dealerSeat;
+    // After a refresh or rejoin my own cards arrive here
+    const me = payload.players.find(p => p.id === this.myPlayerId);
+    if (me?.hole_cards) this._myHoleCards = me.hole_cards.length ? me.hole_cards : null;
+    this._handOver = payload.stage === 'hand_over';
     this.renderAll();
+    this._updateDealButton();
+    if (payload.action_deadline) this._startTurnTimer(payload.action_deadline);
   }
 
   handlePlayerJoined(payload) {
@@ -133,7 +140,13 @@ class GameState {
 
   handlePlayerLeft(payload) {
     if (!this.state) return;
-    this.state.players = this.state.players.filter(p => p.id !== payload.player_id);
+    if (payload.removed) {
+      this.state.players = this.state.players.filter(p => p.id !== payload.player_id);
+    } else {
+      // Only disconnected: they keep their seat until the grace period ends
+      const p = this.state.players.find(p => p.id === payload.player_id);
+      if (p) p.is_connected = false;
+    }
     if (payload.new_admin_id) this.state.admin_id = payload.new_admin_id;
     this.renderPlayers();
     this.renderAdminPanel();
@@ -153,19 +166,12 @@ class GameState {
     this._turnDeadline = null;
     this._winnerIds = new Set();
     this._handLabels = {};
-    const inHand = payload.player_ids || [];
+    // payload.players and pot_total already reflect the posted blinds
     Object.assign(this.state, payload);
     this.state.stage = 'pre_flop';
     this.state.community_cards = [];
-    this.state.pot_total = 0;
     this.state.current_player_id = null;
-    // Reset player states; mark who was dealt into this hand (for face-down cards)
-    this.state.players.forEach(p => {
-      p.is_folded = false;
-      p.is_all_in = false;
-      p.current_bet = 0;
-      p.has_cards = inHand.includes(p.id);
-    });
+    this._handOver = false;
     this.renderAll();
     this._log(`--- Hand #${payload.hand_number} started ---`);
     document.getElementById('start-game-btn')?.classList.add('hidden');
@@ -201,18 +207,22 @@ class GameState {
     this._startTurnTimer(payload.deadline);
   }
 
+  // Take stacks, bets and statuses from the server rather than tallying here
+  _applyPlayers(players, keys) {
+    (players || []).forEach(update => {
+      const p = this.state.players.find(p => p.id === update.id);
+      if (p) keys.forEach(k => { p[k] = update[k]; });
+    });
+  }
+
   handlePlayerActed(payload) {
     if (!this.state) return;
+    this._applyPlayers(payload.players, ['chips', 'current_bet', 'is_folded', 'is_all_in']);
     const p = this.state.players.find(p => p.id === payload.player_id);
-    if (p) {
-      if (payload.action === 'fold') p.is_folded = true;
-      if (payload.action === 'all_in') p.is_all_in = true;
-      p.current_bet = (p.current_bet || 0) + payload.amount;
-    }
     this.state.pot_total = payload.pot_total;
     this.renderPlayers();
     this.renderPot();
-    const name = p ? p.display_name : payload.player_id;
+    const name = p ? p.display_name : 'A player';
     const amtStr = payload.amount > 0 ? ` ${payload.amount}` : '';
     this._log(`${name} ${payload.action}s${amtStr}.`);
 
@@ -244,6 +254,9 @@ class GameState {
       if (wentToShowdown) this.state.stage = 'showdown';
       this.state.current_player_id = null;
       this.state.players.forEach(p => { p.has_cards = false; });
+      // An all-in run-out deals streets that were never announced separately
+      this.state.community_cards = payload.community_cards;
+      this.renderCommunityCards();
     }
     this.renderStageIndicator();
 
@@ -264,14 +277,7 @@ class GameState {
       });
     }
 
-    // Update chip counts
-    if (payload.chips_delta && this.state) {
-      this.state.players.forEach(p => {
-        if (payload.chips_delta[p.id] !== undefined) {
-          p.chips = (p.chips || 0) + payload.chips_delta[p.id];
-        }
-      });
-    }
+    if (this.state) this._applyPlayers(payload.players, ['chips', 'current_bet']);
 
     // Show winner glow and revealed hand names right away
     this.renderPlayers();
@@ -282,10 +288,17 @@ class GameState {
     }, 3000);
 
     // After 5s, reveal the "Deal Next Hand" button to everyone (anyone can click).
+    this._handOver = true;
     if (this._nextHandTimer) clearTimeout(this._nextHandTimer);
     this._nextHandTimer = setTimeout(() => {
-      document.getElementById('next-hand-btn')?.classList.remove('hidden');
+      this._nextHandTimer = null;
+      this._updateDealButton();
     }, 5000);
+  }
+
+  _updateDealButton() {
+    const show = this._handOver && !this._nextHandTimer;
+    document.getElementById('next-hand-btn')?.classList.toggle('hidden', !show);
   }
 
   handleChipsUpdated(payload) {
@@ -320,6 +333,8 @@ class GameState {
   handleError(payload) {
     console.error('Server error:', payload.code, payload.message);
     showToast(payload.message, 'error');
+    // A failed deal must leave the button available to try again
+    this._updateDealButton();
   }
 
   // ---- Rendering ----
@@ -635,7 +650,8 @@ function cardEl(card) {
 }
 
 function escapeHtml(s) {
-  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 function showToast(message, type = 'info') {

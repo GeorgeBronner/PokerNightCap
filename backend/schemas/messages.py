@@ -2,14 +2,15 @@ from pydantic import BaseModel, Field, model_validator
 from typing import Any, Literal, Optional
 
 MAX_DISPLAY_NAME_LENGTH = 20
+MAX_CHIP_SETTING = 1_000_000_000
 
 
 # ---- Shared ----
 
 class GameSettings(BaseModel):
-    small_blind: int = Field(default=10, ge=1)
-    big_blind: int = Field(default=20, ge=1)
-    starting_chips: int = Field(default=1000, ge=1)
+    small_blind: int = Field(default=10, ge=1, le=MAX_CHIP_SETTING)
+    big_blind: int = Field(default=20, ge=1, le=MAX_CHIP_SETTING)
+    starting_chips: int = Field(default=1000, ge=1, le=MAX_CHIP_SETTING)
     turn_timer_seconds: int = Field(default=30, ge=1, le=600)
 
     @model_validator(mode="after")
@@ -52,7 +53,7 @@ class AdminStartGameMsg(BaseModel):
 class AdminAddChipsMsg(BaseModel):
     type: Literal["admin_add_chips"]
     target_player_id: str
-    amount: int
+    amount: int = Field(ge=-MAX_CHIP_SETTING, le=MAX_CHIP_SETTING)
 
 
 class AdminTransferMsg(BaseModel):
@@ -95,8 +96,9 @@ def player_joined(player: dict) -> dict:
     return _make("player_joined", player=player)
 
 
-def player_left(player_id: str, new_admin_id: Optional[str] = None) -> dict:
-    return _make("player_left", player_id=player_id, new_admin_id=new_admin_id)
+def player_left(player_id: str, new_admin_id: Optional[str] = None, removed: bool = False) -> dict:
+    """removed=False is a dropped connection: the player keeps their seat."""
+    return _make("player_left", player_id=player_id, new_admin_id=new_admin_id, removed=removed)
 
 
 def admin_changed(new_admin_id: str) -> dict:
@@ -109,6 +111,8 @@ def hand_started(
     small_blind_seat: int,
     big_blind_seat: int,
     player_ids: Optional[list] = None,
+    players: Optional[list] = None,
+    pot_total: int = 0,
 ) -> dict:
     return _make(
         "hand_started",
@@ -117,6 +121,8 @@ def hand_started(
         small_blind_seat=small_blind_seat,
         big_blind_seat=big_blind_seat,
         player_ids=player_ids or [],
+        players=players or [],
+        pot_total=pot_total,
     )
 
 
@@ -145,16 +151,24 @@ def action_required(
     )
 
 
-def player_acted(player_id: str, action: str, amount: int, pot_total: int) -> dict:
-    return _make("player_acted", player_id=player_id, action=action, amount=amount, pot_total=pot_total)
+def player_acted(player_id: str, action: str, amount: int, pot_total: int, players: Optional[list] = None) -> dict:
+    return _make(
+        "player_acted", player_id=player_id, action=action, amount=amount, pot_total=pot_total, players=players or [],
+    )
 
 
 def stage_changed(stage: str, community_cards: list) -> dict:
     return _make("stage_changed", stage=stage, community_cards=community_cards)
 
 
-def hand_result(winners: list, pots: list, player_hands: dict, chips_delta: dict) -> dict:
-    return _make("hand_result", winners=winners, pots=pots, player_hands=player_hands, chips_delta=chips_delta)
+def hand_result(
+    winners: list, pots: list, player_hands: dict, chips_delta: dict,
+    community_cards: Optional[list] = None, players: Optional[list] = None,
+) -> dict:
+    return _make(
+        "hand_result", winners=winners, pots=pots, player_hands=player_hands, chips_delta=chips_delta,
+        community_cards=community_cards or [], players=players or [],
+    )
 
 
 def chips_updated(player_id: str, new_total: int, reason: str) -> dict:

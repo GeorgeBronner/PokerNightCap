@@ -52,7 +52,7 @@
         <button class="preset" id="preset-half">½ Pot</button>
         <button class="preset" id="preset-pot">Pot</button>
         <button class="preset" id="preset-max">Max</button>
-        <input type="range" id="raise-slider" min="20" max="1000" step="10" value="20">
+        <input type="range" id="raise-slider" min="20" max="1000" step="1" value="20">
         <span id="raise-value">$20</span>
       </div>
     </div>
@@ -199,7 +199,9 @@
   // Socket message routing
   socket
     .on('room_joined', (p) => {
-      // Update token in case it changed
+      // Rejoining after the grace period issues a new seat, id and token
+      sessionStorage.setItem('player_id', p.player_id);
+      gameState.myPlayerId = p.player_id;
       if (p.reconnect_token) sessionStorage.setItem('reconnect_token', p.reconnect_token);
       gameState.handleRoomState(p);
       const count = (p.players || []).length;
@@ -221,7 +223,11 @@
     .on('stage_changed', (p) => gameState.handleStageChanged(p))
     .on('hand_result', (p) => gameState.handleHandResult(p))
     .on('chips_updated', (p) => gameState.handleChipsUpdated(p))
-    .on('player_kicked', (p) => gameState.handlePlayerKicked(p))
+    .on('player_kicked', (p) => {
+      // The server closes the socket next; don't auto-reconnect into a new seat
+      if (p.player_id === gameState.myPlayerId) socket.close();
+      gameState.handlePlayerKicked(p);
+    })
     .on('settings_updated', (p) => gameState.handleSettingsUpdated(p))
     .on('chat_message', (p) => {
       if (p.is_system) chatBox.addSystemMessage(p.message, p.timestamp);
