@@ -3,6 +3,7 @@ import os
 from contextlib import asynccontextmanager
 
 import sentry_sdk
+from sentry_sdk.integrations.logging import LoggingIntegration
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
@@ -19,7 +20,13 @@ if os.getenv("SENTRY_DSN"):
         dsn=os.getenv("SENTRY_DSN"),
         environment=os.getenv("SENTRY_ENVIRONMENT", "production"),
         traces_sample_rate=float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.1")),
-        send_default_pii=True,
+        data_collection={
+            # SQL parameters and locals can hold chat text and reconnect tokens
+            "database_query_data": False,
+            "stack_frame_variables": {"mode": "denylist"},
+        },
+        # Not auto-enabled: report ERROR logs (uvicorn, asyncio tasks) as events
+        integrations=[LoggingIntegration(level=None, event_level=logging.ERROR)],
     )
     logger.info(
         "Sentry initialized (environment=%s)",
