@@ -1,4 +1,4 @@
-import random
+import secrets
 import string
 import time
 import uuid
@@ -8,11 +8,15 @@ from .deck import Deck
 from .evaluator import HandResult, evaluate_hand, find_winners
 from .state import GameStage, GameState, Player, Pot
 
+_BETTING_STAGES = (GameStage.PRE_FLOP, GameStage.FLOP, GameStage.TURN, GameStage.RIVER)
+MAX_STACK = 10**12  # keeps every chip count well inside SQLite's integer range
+_rng = secrets.SystemRandom()
+
 
 def generate_room_code(existing: set[str]) -> str:
     chars = string.ascii_uppercase + string.digits
     while True:
-        code = "".join(random.choices(chars, k=6))
+        code = "".join(_rng.choices(chars, k=6))
         if code not in existing:
             return code
 
@@ -29,6 +33,7 @@ class Room:
         self.admin_id: Optional[str] = None
         self.state: Optional[GameState] = None
         self._hand_number: int = 0
+        self._dealer_seat: int = -1
 
     # -------------------------
     # Player management
@@ -52,12 +57,41 @@ class Room:
             self.admin_id = player.id
         return player
 
-    def remove_player(self, player_id: str) -> None:
+    def remove_player(self, player_id: str) -> bool:
+        """Remove a player, folding them out of any hand in progress.
+
+        Returns True if that fold changed the hand, in which case the caller
+        must drive the table on (next turn, next street or showdown).
+        """
+        folded = self._fold_out(player_id)
         was_admin = self.admin_id == player_id
         self.players = [p for p in self.players if p.id != player_id]
         if was_admin:
             elected = self._elect_admin()
             self.admin_id = elected.id if elected else None
+        return folded
+
+    def hand_in_progress(self) -> bool:
+        return self.state is not None and self.state.stage in (*_BETTING_STAGES, GameStage.SHOWDOWN)
+
+    def _fold_out(self, player_id: str) -> bool:
+        """Fold a departing player. Their chips stay in the pot."""
+        state = self.state
+        if state is None or state.stage not in _BETTING_STAGES:
+            return False
+        idx = next((i for i, p in enumerate(state.players) if p.id == player_id), None)
+        if idx is None or state.players[idx].is_folded:
+            return False
+        state.players[idx].is_folded = True
+        if player_id in state.players_to_act:
+            state.players_to_act.remove(player_id)
+        if (
+            idx == state.current_player_index
+            or len(self._active_not_folded(state)) == 1
+            or self._betting_round_complete(state)
+        ):
+            self._advance_turn(state)
+        return True
 
     def reconnect_player(self, reconnect_token: str) -> Optional[Player]:
         for p in self.players:
@@ -103,6 +137,11 @@ class Room:
         self.admin_id = to_id
 
     def kick_player(self, admin_id: str, target_id: str) -> Player:
+        target = self.check_can_kick(admin_id, target_id)
+        self.remove_player(target_id)
+        return target
+
+    def check_can_kick(self, admin_id: str, target_id: str) -> Player:
         if self.admin_id != admin_id:
             raise PermissionError("Only admin can kick players")
         target = self.get_player(target_id)
@@ -110,7 +149,6 @@ class Room:
             raise ValueError("Player not found")
         if target_id == admin_id:
             raise ValueError("Admin cannot kick themselves")
-        self.remove_player(target_id)
         return target
 
     def add_chips(self, admin_id: str, target_id: str, amount: int) -> Player:
@@ -121,6 +159,8 @@ class Room:
         target = self.get_player(target_id)
         if not target:
             raise ValueError("Player not found")
+        if not 0 <= target.chips + amount <= MAX_STACK:
+            raise ValueError("That would put the stack out of range")
         target.chips += amount
         return target
 
@@ -153,7 +193,14 @@ class Room:
     # -------------------------
 
     def start_hand(self) -> GameState:
-        active_players = [p for p in self.players if p.chips > 0 and p.is_connected]
+        if self.hand_in_progress():
+            raise ValueError("A hand is already in progress")
+
+        # Seat order is turn order
+        active_players = sorted(
+            (p for p in self.players if p.chips > 0 and p.is_connected),
+            key=lambda p: p.seat_position,
+        )
         if len(active_players) < 2:
             raise ValueError("Need at least 2 players with chips to start")
 
@@ -169,20 +216,13 @@ class Room:
             p.current_bet = 0
             p.total_invested = 0
 
-        # Determine dealer position (rotate by seat, not list index)
-        if self.state is None:
-            dealer_idx = 0
-        else:
-            # Find previous dealer by identity, then advance to next seat clockwise
-            prev_dealer_id = self.state.players[self.state.dealer_index].id
-            prev_dealer = next((p for p in self.players if p.id == prev_dealer_id), None)
-            prev_seat = prev_dealer.seat_position if prev_dealer else -1
-            by_seat = sorted(active_players, key=lambda p: p.seat_position)
-            next_dealer = next(
-                (p for p in by_seat if p.seat_position > prev_seat),
-                by_seat[0],  # wrap around to lowest seat
-            )
-            dealer_idx = active_players.index(next_dealer)
+        # The button moves to the next occupied seat clockwise, even if the
+        # previous dealer has left
+        dealer_idx = next(
+            (i for i, p in enumerate(active_players) if p.seat_position > self._dealer_seat),
+            0,  # wrap around to lowest seat
+        )
+        self._dealer_seat = active_players[dealer_idx].seat_position
 
         n = len(active_players)
         sb_idx = (dealer_idx + 1) % n if n > 2 else dealer_idx
@@ -212,9 +252,6 @@ class Room:
         if bb_player.chips == 0:
             bb_player.is_all_in = True
 
-        # First to act pre-flop is UTG (seat after BB)
-        first_to_act = (bb_idx + 1) % n
-
         pots = [Pot(amount=sb_amount + bb_amount, eligible_player_ids=[p.id for p in active_players])]
 
         state = GameState(
@@ -225,7 +262,7 @@ class Room:
             pots=pots,
             stage=GameStage.PRE_FLOP,
             dealer_index=dealer_idx,
-            current_player_index=first_to_act,
+            current_player_index=bb_idx,
             small_blind=self.small_blind,
             big_blind=self.big_blind,
             min_raise=self.big_blind,
@@ -237,7 +274,17 @@ class Room:
             players_to_act=[p.id for p in active_players if not p.is_all_in],
         )
         self.state = state
-        return self.state
+
+        # First to act is the first player after the BB who is able to. If the
+        # blinds leave nobody with a decision to make, run the board out.
+        can_act = [p for p in active_players if not p.is_all_in]
+        if len(can_act) > 1 or (can_act and can_act[0].current_bet < self._current_max_bet(state)):
+            order = [(bb_idx + i) % n for i in range(1, n + 1)]
+            state.current_player_index = next(i for i in order if not active_players[i].is_all_in)
+        else:
+            self._return_uncalled_bet(state)
+            self.advance_stage()
+        return state
 
     def apply_action(self, player_id: str, action: str, amount: int = 0) -> dict:
         """
@@ -316,8 +363,9 @@ class Room:
         elif action == "all_in":
             # An all-in that exceeds the current bet is a raise and requires
             # raising rights; all-in for less is always allowed (it's a call).
+            to_match = self._current_max_bet(state)
             if (
-                player.current_bet + player.chips > self._current_max_bet_excluding(state, player)
+                player.current_bet + player.chips > to_match
                 and not self._raise_reopened(state, player)
             ):
                 raise ValueError("Cannot re-raise — the all-in was less than a full raise; call or fold")
@@ -327,7 +375,7 @@ class Room:
             player.is_all_in = True
             self._add_to_pot(state, player, actual)
             # Determine if this all-in constitutes a raise over the current bet.
-            increment = player.current_bet - self._current_max_bet_excluding(state, player)
+            increment = player.current_bet - to_match
             if increment > 0:
                 # A full raise raises the bar for subsequent re-raises; a short
                 # all-in (increment < min_raise) does not change min_raise.
@@ -357,10 +405,14 @@ class Room:
         return result
 
     def _current_max_bet(self, state: GameState) -> int:
-        return max((p.current_bet for p in state.players), default=0)
-
-    def _current_max_bet_excluding(self, state: GameState, exclude: Player) -> int:
-        return max((p.current_bet for p in state.players if p.id != exclude.id), default=0)
+        """The bet a player has to match this street."""
+        highest = max((p.current_bet for p in state.players), default=0)
+        # A big blind who was all-in for less does not lower the price of
+        # entry while two or more players can still contest the difference
+        if state.stage == GameStage.PRE_FLOP:
+            if sum(not p.is_folded and not p.is_all_in for p in state.players) >= 2:
+                return max(highest, state.big_blind)
+        return highest
 
     def _call_amount(self, state: GameState, player: Player) -> int:
         return max(0, self._current_max_bet(state) - player.current_bet)
@@ -541,10 +593,13 @@ class Room:
         # Remaining pot above the highest all-in level
         max_level = max(all_contributions.values()) if all_contributions else 0
         if max_level > prev_level:
-            eligible = [p.id for p in active if active_contributions[p.id] >= max_level]
+            eligible = [p.id for p in active if active_contributions[p.id] > prev_level]
             pot_amount = sum(invested - prev_level for invested in all_contributions.values() if invested > prev_level)
-            if pot_amount > 0 and eligible:
+            if eligible:
                 pots.append(Pot(amount=pot_amount, eligible_player_ids=eligible))
+            elif pots:
+                # Dead money from folded players goes with the highest pot
+                pots[-1].amount += pot_amount
 
         return pots if pots else [Pot(amount=sum(all_contributions.values()), eligible_player_ids=list(active_contributions.keys()))]
 
@@ -556,10 +611,10 @@ class Room:
         """
         dealer_seat = state.players[state.dealer_index].seat_position
 
+        seats = {p.id: p.seat_position for p in state.players}
+
         def key(pid: str) -> int:
-            p = self.get_player(pid)
-            seat = p.seat_position if p else 0
-            return (seat - dealer_seat - 1) % 10  # dealer+1 first, dealer last
+            return (seats[pid] - dealer_seat - 1) % 10  # dealer+1 first, dealer last
 
         return sorted(player_ids, key=key)
 
@@ -570,60 +625,53 @@ class Room:
             raise ValueError("No active game state")
 
         active = self._active_not_folded(state)
+        # Payouts go through state.players, which still holds anyone who has
+        # left the room since the deal
+        in_hand = {p.id: p for p in state.players}
 
-        # If only one player remains (everyone else folded)
+        # Snapshot before the reset clears cards and investments
+        community_cards = [c.to_dict() for c in state.community_cards]
+        hole_cards_snapshot = {p.id: [c.to_dict() for c in p.hole_cards] for p in state.players}
+        chips_start = {p.id: p.chips + p.total_invested for p in state.players}
+
+        chips_delta: dict[str, int] = {}
+        winners_detail = []
+        split_ids: set[str] = set()
+        player_hands: dict[str, HandResult] = {}
+
         if len(active) == 1:
+            # Everyone else folded
             winner = active[0]
             total_pot = sum(p.amount for p in state.pots)
             winner.chips += total_pot
-            state.stage = GameStage.HAND_OVER
-
-            # Snapshot before reset so callers can read hole cards
-            hole_cards_snapshot = {p.id: [c.to_dict() for c in p.hole_cards] for p in state.players}
-
-            result = {
-                "winners": [{"player_id": winner.id, "amount": total_pot, "reason": "last_player"}],
-                "player_hands": {},
-                "chips_delta": {winner.id: total_pot},
-                "pots": [p.to_dict() for p in state.pots],
-                "hole_cards_snapshot": hole_cards_snapshot,
-            }
-            self._reset_for_next_hand(state)
-            return result
-
-        # Evaluate hands for remaining players
-        player_hands: dict[str, HandResult] = {}
-        for p in active:
-            cards = p.hole_cards + state.community_cards
-            player_hands[p.id] = evaluate_hand(cards)
-
-        # Snapshot hole cards before the reset clears them
-        hole_cards_snapshot = {p.id: [c.to_dict() for c in p.hole_cards] for p in state.players}
-
-        # Build side pots from total contributions
-        pots = self.build_side_pots(state.players)
-        if not pots:
+            chips_delta[winner.id] = total_pot
+            winners_detail.append({"player_id": winner.id, "amount": total_pot, "reason": "last_player"})
             pots = state.pots
+        else:
+            # Evaluate hands for remaining players
+            for p in active:
+                player_hands[p.id] = evaluate_hand(p.hole_cards + state.community_cards)
 
-        chips_delta: dict[str, int] = {p.id: 0 for p in state.players}
-        winners_detail = []
+            # Build side pots from total contributions
+            pots = self.build_side_pots(state.players) or state.pots
+            chips_delta = {p.id: 0 for p in state.players}
 
-        for pot in pots:
-            eligible_hands = {pid: player_hands[pid] for pid in pot.eligible_player_ids if pid in player_hands}
-            if not eligible_hands:
-                continue
-            pot_winners = find_winners(eligible_hands)
-            share = pot.amount // len(pot_winners)
-            remainder = pot.amount % len(pot_winners)
-            # Odd chips go to the winners closest to the left of the dealer.
-            ordered_winners = self._order_left_of_dealer(state, pot_winners)
-            for i, wid in enumerate(ordered_winners):
-                award = share + (1 if i < remainder else 0)
-                p = self.get_player(wid)
-                if p:
-                    p.chips += award
-                chips_delta[wid] = chips_delta.get(wid, 0) + award
-                winners_detail.append({"player_id": wid, "amount": award, "pot": pot.amount})
+            for pot in pots:
+                eligible_hands = {pid: player_hands[pid] for pid in pot.eligible_player_ids if pid in player_hands}
+                if not eligible_hands:
+                    continue
+                pot_winners = find_winners(eligible_hands)
+                if len(pot_winners) > 1:
+                    split_ids.update(pot_winners)
+                share = pot.amount // len(pot_winners)
+                remainder = pot.amount % len(pot_winners)
+                # Odd chips go to the winners closest to the left of the dealer.
+                ordered_winners = self._order_left_of_dealer(state, pot_winners)
+                for i, wid in enumerate(ordered_winners):
+                    award = share + (1 if i < remainder else 0)
+                    in_hand[wid].chips += award
+                    chips_delta[wid] = chips_delta.get(wid, 0) + award
+                    winners_detail.append({"player_id": wid, "amount": award, "pot": pot.amount})
 
         state.stage = GameStage.HAND_OVER
 
@@ -632,6 +680,19 @@ class Room:
             "player_hands": {pid: hand.to_dict() for pid, hand in player_hands.items()},
             "chips_delta": chips_delta,
             "pots": [p.to_dict() for p in pots],
+            "community_cards": community_cards,
+            "player_records": [
+                {
+                    "display_name": p.display_name,
+                    "seat": p.seat_position,
+                    "hole_cards": hole_cards_snapshot[p.id],
+                    "chips_start": chips_start[p.id],
+                    "chips_end": p.chips,
+                    "winnings": chips_delta.get(p.id, 0),
+                    "result": "split" if p.id in split_ids else "won" if chips_delta.get(p.id, 0) > 0 else "lost",
+                }
+                for p in state.players
+            ],
             "hole_cards_snapshot": hole_cards_snapshot,
         }
         self._reset_for_next_hand(state)
@@ -728,6 +789,7 @@ class Room:
             "pots": pots,
             "pot_total": pot_total,
             "stage": state.stage.value if state else GameStage.WAITING.value,
+            "action_deadline": state.action_deadline if self.hand_in_progress() else None,
             "current_player_index": current_player_index,
             "current_player_id": current_player_id,
             "dealer_index": state.dealer_index if state else 0,

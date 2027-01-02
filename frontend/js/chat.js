@@ -52,12 +52,15 @@ class ChatBox {
     const el = document.createElement('div');
     el.className = `chat-entry${isSystem ? ' chat-system' : ''}`;
     const time = timestamp ? new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
-    el.innerHTML = `<span class="chat-sender">${isSystem ? '' : sender + ': '}</span><span class="chat-text">${this._escapeHtml(text)}</span><span class="chat-time">${time}</span>`;
+    // textContent only: names and messages come from other players
+    const parts = { 'chat-sender': isSystem ? '' : `${sender}: `, 'chat-text': text, 'chat-time': time };
+    Object.entries(parts).forEach(([cls, value]) => {
+      const span = document.createElement('span');
+      span.className = cls;
+      span.textContent = value;
+      el.appendChild(span);
+    });
     return el;
-  }
-
-  _escapeHtml(s) {
-    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
 
   _switchTab(tab) {

@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from typing import ClassVar
-import random
+import secrets
 
 SUITS = ["clubs", "diamonds", "hearts", "spades"]
 RANKS = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"]
@@ -46,7 +46,7 @@ class Deck:
         self._dealt: int = 0
 
     def shuffle(self) -> None:
-        random.shuffle(self._cards)
+        secrets.SystemRandom().shuffle(self._cards)
         self._dealt = 0
 
     def deal(self, n: int = 1) -> list[Card]:

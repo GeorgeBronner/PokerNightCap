@@ -1,6 +1,8 @@
 import asyncio
 import json
+import logging
 import time
+from collections import deque
 from datetime import UTC, datetime
 from typing import Optional
 
@@ -8,6 +10,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
 from game.room import Room, generate_room_code
+from game.state import GameStage
 from schemas import messages as msg
 
 
@@ -16,6 +19,9 @@ def _first_error(e: ValidationError) -> str:
     err = e.errors()[0]
     loc = ".".join(str(part) for part in err["loc"])
     return f"{loc}: {err['msg']}" if loc else err["msg"]
+
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -32,6 +38,27 @@ _timer_tasks: dict[str, asyncio.Task] = {}
 _reconnect_tasks: dict[str, asyncio.Task] = {}
 
 RECONNECT_GRACE_SECONDS = 60
+
+# Abuse limits: the server is public and has no accounts
+MAX_ROOMS = 200
+JOIN_TIMEOUT_SECONDS = 30
+RATE_LIMIT_MESSAGES = 40
+RATE_LIMIT_WINDOW_SECONDS = 5
+
+# room_code -> lock that keeps history writes in the order they happened
+_db_locks: dict[str, asyncio.Lock] = {}
+# Strong references so fire-and-forget tasks are not garbage collected
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _spawn(coro) -> None:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+def _public_players(room: Room) -> list[dict]:
+    return [p.to_dict() for p in room.players]
 
 
 class ConnectionManager:
@@ -71,7 +98,7 @@ async def broadcast_system_message(room_code: str, room: Room, text: str) -> Non
         room_code,
         msg.chat_message_out("System", text, is_system=True, timestamp=timestamp),
     )
-    asyncio.create_task(persist_chat(room_code, room, "System", text, is_system=True))
+    _spawn(persist_chat(room_code, room, "System", text, is_system=True))
 
 
 # -------------------------
@@ -86,7 +113,7 @@ async def websocket_endpoint(websocket: WebSocket, room_code: str):
 
     try:
         # First message must be join_room or create_room
-        raw = await websocket.receive_text()
+        raw = await asyncio.wait_for(websocket.receive_text(), JOIN_TIMEOUT_SECONDS)
         data = json.loads(raw)
         msg_type = data.get("type")
 
@@ -102,12 +129,24 @@ async def websocket_endpoint(websocket: WebSocket, room_code: str):
         if player_id is None:
             return
 
-        manager.connect(websocket, player_id)
-
         # Main message loop — a malformed message gets an error reply instead
         # of tearing down the connection mid-hand.
+        recent: deque[float] = deque(maxlen=RATE_LIMIT_MESSAGES)
         while True:
             raw = await websocket.receive_text()
+
+            # A kicked or expired player's socket must not keep playing
+            room = room_registry.get(current_room_code)
+            if not room or not room.get_player(player_id):
+                await websocket.close()
+                return
+
+            now = time.monotonic()
+            if len(recent) == RATE_LIMIT_MESSAGES and now - recent[0] < RATE_LIMIT_WINDOW_SECONDS:
+                await websocket.send_json(msg.error("rate_limited", "Slow down"))
+                continue
+            recent.append(now)
+
             try:
                 data = json.loads(raw)
                 if not isinstance(data, dict):
@@ -118,9 +157,10 @@ async def websocket_endpoint(websocket: WebSocket, room_code: str):
             except Exception as e:
                 await websocket.send_json(msg.error("invalid_message", str(e)))
 
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, TimeoutError):
         pass
     except Exception as e:
+        logger.warning("WebSocket session failed", exc_info=True)
         try:
             await websocket.send_json(msg.error("internal_error", str(e)))
         except Exception:
@@ -142,6 +182,10 @@ async def handle_create_room(websocket: WebSocket, data: dict):
         await websocket.send_json(msg.error("invalid_name", "Display name required"))
         return None, None
 
+    if len(room_registry) >= MAX_ROOMS:
+        await websocket.send_json(msg.error("server_full", "Too many open tables. Try again later."))
+        return None, None
+
     settings = parsed.settings.model_dump()
     room_code = generate_room_code(set(room_registry.keys()))
     room = Room(room_code, settings)
@@ -155,9 +199,10 @@ async def handle_create_room(websocket: WebSocket, data: dict):
             gs = GameSession(room_code=room_code, settings=settings)
             session.add(gs)
     except Exception:
-        pass
+        logger.exception("Failed to save game session")
 
     player = room.add_player(display_name)
+    manager.connect(websocket, player.id)
     state = room.public_state_dict(for_player_id=player.id)
     await websocket.send_json(
         msg.room_joined(
@@ -192,8 +237,7 @@ async def handle_join_room(websocket: WebSocket, data: dict, url_room_code: str)
         admin_before = room.admin_id
         player = room.reconnect_player(reconnect_token)
         if player:
-            if room.admin_id != admin_before:
-                await manager.broadcast(room_code, msg.admin_changed(room.admin_id))
+            manager.connect(websocket, player.id)
             # Cancel pending removal task
             task = _reconnect_tasks.pop(player.id, None)
             if task:
@@ -206,6 +250,8 @@ async def handle_join_room(websocket: WebSocket, data: dict, url_room_code: str)
                     room_state=state,
                 )
             )
+            if room.admin_id != admin_before:
+                await manager.broadcast(room_code, msg.admin_changed(room.admin_id), exclude_player_id=player.id)
             await manager.broadcast(room_code, msg.player_joined(player.to_dict()), exclude_player_id=player.id)
             # If it was their turn, send action_required again
             await maybe_send_action_required(room, player.id)
@@ -222,6 +268,7 @@ async def handle_join_room(websocket: WebSocket, data: dict, url_room_code: str)
         await websocket.send_json(msg.error("join_failed", str(e)))
         return None, None
 
+    manager.connect(websocket, player.id)
     state = room.public_state_dict(for_player_id=player.id)
     await websocket.send_json(
         msg.room_joined(
@@ -259,39 +306,52 @@ async def on_disconnect(player_id: str, room_code: str, websocket: Optional[WebS
     if room.admin_id != old_admin:
         await manager.broadcast(room_code, msg.admin_changed(room.admin_id))
 
-    # Grace period — remove if not reconnected within 60s
+    # Grace period — remove if not reconnected within 60s. Until then their
+    # turns run on the normal timer, so a refresh does not cost them the hand.
     async def remove_after_grace():
         await asyncio.sleep(RECONNECT_GRACE_SECONDS)
-        p = room.get_player(player_id)
+        # An all-in player has nothing left to decide; let them see the hand out
+        while (p := room.get_player(player_id)) and p.is_all_in and room.hand_in_progress():
+            await asyncio.sleep(1)
         if p and not p.is_connected:
-            room.remove_player(player_id)
-            await manager.broadcast(room_code, msg.player_left(player_id, room.admin_id))
+            await remove_from_table(room, room_code, player_id)
             if not room.players:
                 room_registry.pop(room_code, None)
+                _db_locks.pop(room_code, None)
 
-    task = asyncio.create_task(remove_after_grace())
-    _reconnect_tasks[player_id] = task
-
-    # If it was this player's turn, auto-fold after grace
-    state = room.state
-    if (
-        state
-        and state.players
-        and 0 <= state.current_player_index < len(state.players)
-        and state.players[state.current_player_index].id == player_id
-    ):
-        await auto_fold_disconnected(room, player_id, room_code)
+    previous = _reconnect_tasks.pop(player_id, None)
+    if previous:
+        previous.cancel()
+    _reconnect_tasks[player_id] = asyncio.create_task(remove_after_grace())
 
 
-async def auto_fold_disconnected(room: Room, player_id: str, room_code: str) -> None:
-    """Auto-fold a disconnected player's turn."""
-    try:
-        pre_stage = room.state.stage.value if room.state else None
-        result = room.apply_action(player_id, "fold")
-        await manager.broadcast(room_code, msg.player_acted(player_id, "fold", 0, result["pot_total"]))
+async def remove_from_table(room: Room, room_code: str, player_id: str, kicked: bool = False) -> None:
+    """Take a player out of the room, and out of any hand they are part of."""
+    player = room.get_player(player_id)
+    if not player:
+        return
+    pre_stage = room.state.stage.value if room.state else None
+    waiting_on = _current_player(room)
+    hand_changed = room.remove_player(player_id)
+    task = _timer_tasks.pop(player_id, None)
+    if task:
+        task.cancel()
+
+    if kicked:
+        await manager.broadcast(room_code, msg.player_kicked(player_id))
+    else:
+        await manager.broadcast(room_code, msg.player_left(player_id, room.admin_id, removed=True))
+
+    if hand_changed:
+        _spawn(persist_action(room_code, room, room.state.hand_number, player.display_name, pre_stage, "fold", 0))
+        pot_total = sum(p.amount for p in room.state.pots)
+        await manager.broadcast(
+            room_code, msg.player_acted(player_id, "fold", 0, pot_total, _public_players(room))
+        )
+        # Folding a bystander leaves the current turn (and its clock) alone
+        if waiting_on and _current_player(room) is waiting_on and room.state.stage.value == pre_stage:
+            return
         await after_action(room, room_code, pre_stage)
-    except Exception:
-        pass
 
 
 # -------------------------
@@ -333,46 +393,52 @@ async def handle_player_action(websocket: WebSocket, player_id: str, room_code: 
         await websocket.send_json(msg.error("invalid_action", _first_error(e)))
         return
 
-    action = parsed.action
-    amount = parsed.amount
-
-    pre_stage = room.state.stage.value if room.state else None
-
     try:
-        result = room.apply_action(player_id, action, amount)
+        await perform_action(room, room_code, player_id, parsed.action, parsed.amount)
     except (ValueError, PermissionError) as e:
         await websocket.send_json(msg.error("invalid_action", str(e)))
-        return
+
+
+async def perform_action(room: Room, room_code: str, player_id: str, action: str, amount: int = 0) -> None:
+    """Apply a betting action (from a player or the turn timer) and move the hand on."""
+    pre_stage = room.state.stage.value if room.state else None
+    result = room.apply_action(player_id, action, amount)
 
     # Cancel the pending auto-act timer only once the action succeeded —
     # a rejected action must not disarm the timeout (stall prevention).
     task = _timer_tasks.pop(player_id, None)
-    if task:
+    if task and task is not asyncio.current_task():
         task.cancel()
 
-    await manager.broadcast(room_code, msg.player_acted(player_id, action, result["amount"], result["pot_total"]))
+    # Captured now: the hand may have moved on by the time this is written
+    _spawn(persist_action(
+        room_code, room, room.state.hand_number, room.get_player(player_id).display_name,
+        pre_stage, action, result["amount"],
+    ))
 
-    # Persist action to DB
-    asyncio.create_task(persist_action(room_code, player_id, room, action, amount))
-
+    await manager.broadcast(
+        room_code,
+        msg.player_acted(player_id, action, result["amount"], result["pot_total"], _public_players(room)),
+    )
     await after_action(room, room_code, pre_stage)
 
 
 async def after_action(room: Room, room_code: str, pre_stage: Optional[str] = None) -> None:
     """Handle post-action: check for showdown, next turn, or stage change."""
-    from game.state import GameStage
-
     state = room.state
     if not state:
         return
 
     if state.stage == GameStage.SHOWDOWN:
         result = room.resolve_showdown()
+        _spawn(persist_hand_result(room_code, room, state.hand_number, result))
         await manager.broadcast(
             room_code,
-            msg.hand_result(result["winners"], result["pots"], result["player_hands"], result["chips_delta"]),
+            msg.hand_result(
+                result["winners"], result["pots"], result["player_hands"], result["chips_delta"],
+                result["community_cards"], _public_players(room),
+            ),
         )
-        asyncio.create_task(persist_hand_result(room_code, room, result))
         return
 
     if state.stage == GameStage.HAND_OVER:
@@ -389,35 +455,60 @@ async def after_action(room: Room, room_code: str, pre_stage: Optional[str] = No
     await send_action_required(room, room_code)
 
 
-async def send_action_required(room: Room, room_code: str) -> None:
-    from game.state import GameStage
-
+def _current_player(room: Room):
+    """Whoever the table is waiting on, or None."""
     state = room.state
     if not state or state.stage in (GameStage.WAITING, GameStage.HAND_OVER, GameStage.SHOWDOWN):
-        return
-
-    if not state.players or state.current_player_index >= len(state.players):
-        return
-
+        return None
+    if not 0 <= state.current_player_index < len(state.players):
+        return None
     current = state.players[state.current_player_index]
-    if current.is_folded or current.is_all_in:
+    return None if current.is_folded or current.is_all_in else current
+
+
+def _action_required_msg(room: Room, player_id: str) -> dict:
+    valid = room.get_valid_actions(player_id)
+    return msg.action_required(
+        player_id=player_id,
+        valid_actions=valid.get("valid_actions", []),
+        min_raise=valid.get("min_raise", 0),
+        call_amount=valid.get("call_amount", 0),
+        time_limit_seconds=room.state.turn_timer_seconds,
+        deadline=room.state.action_deadline,
+        max_raise=valid.get("max_raise", 0),
+    )
+
+
+async def send_action_required(room: Room, room_code: str) -> None:
+    """Start the current player's turn: prompt them and arm the turn timer."""
+    current = _current_player(room)
+    if not current:
         return
 
-    valid = room.get_valid_actions(current.id)
+    state = room.state
     deadline = time.time() + state.turn_timer_seconds
+    state.action_deadline = deadline
 
-    await manager.send(
-        current.id,
-        msg.action_required(
-            player_id=current.id,
-            valid_actions=valid.get("valid_actions", []),
-            min_raise=valid.get("min_raise", 0),
-            call_amount=valid.get("call_amount", 0),
-            time_limit_seconds=state.turn_timer_seconds,
-            deadline=deadline,
-            max_raise=valid.get("max_raise", 0),
-        ),
-    )
+    # Arm the timer before any await so this turn can never be left without one
+    task = _timer_tasks.pop(current.id, None)
+    if task and task is not asyncio.current_task():
+        task.cancel()
+
+    async def auto_act_on_timeout():
+        await asyncio.sleep(state.turn_timer_seconds + 2)  # +2s buffer
+        # Do nothing if that turn is already over
+        if room.state is not state or state.action_deadline != deadline or _current_player(room) is not current:
+            return
+        try:
+            # Check when free to do so; only fold if facing a bet
+            valid_now = room.get_valid_actions(current.id).get("valid_actions", [])
+            await perform_action(room, room_code, current.id, "check" if "check" in valid_now else "fold")
+        except Exception:
+            logger.exception("Turn timer failed")
+
+    _timer_tasks[current.id] = asyncio.create_task(auto_act_on_timeout())
+
+    await manager.send(current.id, _action_required_msg(room, current.id))
 
     # Also broadcast to all (so other players know whose turn it is)
     await manager.broadcast(
@@ -432,48 +523,12 @@ async def send_action_required(room: Room, room_code: str) -> None:
         exclude_player_id=current.id,
     )
 
-    # Schedule auto-fold timer
-    task = _timer_tasks.pop(current.id, None)
-    if task:
-        task.cancel()
-
-    async def auto_act_on_timeout():
-        await asyncio.sleep(state.turn_timer_seconds + 2)  # +2s buffer
-        p = room.get_player(current.id)
-        cur_state = room.state
-        is_still_their_turn = (
-            cur_state is not None
-            and cur_state.players
-            and 0 <= cur_state.current_player_index < len(cur_state.players)
-            and cur_state.players[cur_state.current_player_index].id == current.id
-        )
-        if (
-            p and not p.is_folded and
-            cur_state and
-            cur_state.stage not in (GameStage.WAITING, GameStage.HAND_OVER) and
-            is_still_their_turn
-        ):
-            try:
-                pre_stage = cur_state.stage.value
-                # Check when free to do so; only fold if facing a bet
-                valid_now = room.get_valid_actions(current.id).get("valid_actions", [])
-                action = "check" if "check" in valid_now else "fold"
-                result = room.apply_action(current.id, action)
-                await manager.broadcast(room_code, msg.player_acted(current.id, action, 0, result["pot_total"]))
-                await after_action(room, room_code, pre_stage)
-            except Exception:
-                pass
-
-    _timer_tasks[current.id] = asyncio.create_task(auto_act_on_timeout())
-
 
 async def maybe_send_action_required(room: Room, player_id: str) -> None:
-    state = room.state
-    if not state:
-        return
-    if state.players and state.players[state.current_player_index].id == player_id:
-        room_code = room.room_code
-        await send_action_required(room, room_code)
+    """Re-prompt a reconnecting player, keeping the original deadline."""
+    current = _current_player(room)
+    if current and current.id == player_id:
+        await manager.send(player_id, _action_required_msg(room, player_id))
 
 
 async def _start_hand(room: Room, room_code: str, websocket: WebSocket) -> None:
@@ -499,6 +554,8 @@ async def _start_hand(room: Room, room_code: str, websocket: WebSocket) -> None:
             players[sb_idx].seat_position,
             players[bb_idx].seat_position,
             player_ids=[p.id for p in players],
+            players=_public_players(room),
+            pot_total=sum(p.amount for p in state.pots),
         ),
     )
 
@@ -506,8 +563,8 @@ async def _start_hand(room: Room, room_code: str, websocket: WebSocket) -> None:
     for p in players:
         await manager.send(p.id, msg.hole_cards_dealt([c.to_dict() for c in p.hole_cards]))
 
-    # Send action_required to first player
-    await send_action_required(room, room_code)
+    # Prompt the first player, or show the result if the blinds put everyone all-in
+    await after_action(room, room_code, GameStage.PRE_FLOP.value)
 
 
 async def handle_admin_start_game(websocket: WebSocket, player_id: str, room_code: str, data: dict) -> None:
@@ -522,14 +579,12 @@ async def handle_admin_start_game(websocket: WebSocket, player_id: str, room_cod
 
 async def handle_deal_next_hand(websocket: WebSocket, player_id: str, room_code: str, data: dict) -> None:
     """Any player may deal the next hand once the previous one is over."""
-    from game.state import GameStage
-
     room = room_registry.get(room_code)
     if not room:
         return
     # Ignore if a hand is already in progress (guards against double-clicks /
     # two players clicking at once — start_hand runs before the next await).
-    if room.state and room.state.stage not in (GameStage.WAITING, GameStage.HAND_OVER):
+    if room.hand_in_progress():
         return
     await _start_hand(room, room_code, websocket)
 
@@ -557,7 +612,7 @@ async def handle_chat(websocket: WebSocket, player_id: str, room_code: str, data
         msg.chat_message_out(player.display_name, message, is_system=False, timestamp=timestamp),
     )
 
-    asyncio.create_task(persist_chat(room_code, room, player.display_name, message, is_system=False))
+    _spawn(persist_chat(room_code, room, player.display_name, message, is_system=False))
 
 
 async def handle_admin_add_chips(websocket: WebSocket, player_id: str, room_code: str, data: dict) -> None:
@@ -609,21 +664,28 @@ async def handle_admin_kick_player(websocket: WebSocket, player_id: str, room_co
     except ValidationError as e:
         await websocket.send_json(msg.error("kick_failed", _first_error(e)))
         return
+    target = room.get_player(parsed.target_player_id)
     try:
-        target = room.kick_player(player_id, parsed.target_player_id)
-        # Send directly to the kicked player first — kick_player removes them from
-        # room.players so broadcast() won't reach them, but the WS is still open.
-        await manager.send(target.id, msg.player_kicked(target.id))
-        await manager.broadcast(room_code, msg.player_kicked(target.id))
-        manager.disconnect(target.id)
-        admin = room.get_player(player_id)
-        admin_name = admin.display_name if admin else "Admin"
-        await broadcast_system_message(
-            room_code, room,
-            f"{target.display_name} was kicked from the table by {admin_name} (had ${target.chips:,}).",
-        )
+        room.check_can_kick(player_id, parsed.target_player_id)
     except (ValueError, PermissionError) as e:
         await websocket.send_json(msg.error("kick_failed", str(e)))
+        return
+
+    # Tell the kicked player first, then cut their connection
+    await manager.send(target.id, msg.player_kicked(target.id))
+    kicked_socket = _connections.pop(target.id, None)
+    await remove_from_table(room, room_code, target.id, kicked=True)
+    admin = room.get_player(player_id)
+    admin_name = admin.display_name if admin else "Admin"
+    await broadcast_system_message(
+        room_code, room,
+        f"{target.display_name} was kicked from the table by {admin_name} (had ${target.chips:,}).",
+    )
+    if kicked_socket:
+        try:
+            await kicked_socket.close()
+        except Exception:
+            pass  # already gone
 
 
 async def handle_admin_update_settings(websocket: WebSocket, player_id: str, room_code: str, data: dict) -> None:
@@ -693,116 +755,98 @@ async def handle_ping(websocket: WebSocket, player_id: str, room_code: str, data
 
 # -------------------------
 # DB persistence helpers (fire-and-forget)
+#
+# Callers pass values captured at the time of the event. Each write holds the
+# room's lock, so they land in order and each hand gets exactly one record.
 # -------------------------
 
-async def persist_action(room_code: str, player_id: str, room: Room, action: str, amount: int) -> None:
+def _db_lock(room_code: str) -> asyncio.Lock:
+    return _db_locks.setdefault(room_code, asyncio.Lock())
+
+
+async def _game_session_id(session, room_code: str) -> Optional[int]:
+    from db.models import GameSession
+    from sqlalchemy import select
+
+    result = await session.execute(select(GameSession.id).where(GameSession.room_code == room_code))
+    return result.scalar_one_or_none()
+
+
+async def _hand_record(session, game_session_id: int, hand_number: int):
+    from db.models import HandRecord
+    from sqlalchemy import select
+
+    result = await session.execute(
+        select(HandRecord).where(
+            HandRecord.game_session_id == game_session_id,
+            HandRecord.hand_number == hand_number,
+        )
+    )
+    hand = result.scalar_one_or_none()
+    if not hand:
+        hand = HandRecord(game_session_id=game_session_id, hand_number=hand_number, community_cards=[], pot_total=0)
+        session.add(hand)
+        await session.flush()
+    return hand
+
+
+async def persist_action(
+    room_code: str, room: Room, hand_number: int, name: str, stage: str, action: str, amount: int,
+) -> None:
     try:
         from db.database import get_session
-        from db.models import GameSession, HandRecord, ActionRecord
-        from sqlalchemy import select
+        from db.models import ActionRecord
 
-        player = room.get_player(player_id)
-        state = room.state
-        if not player or not state:
-            return
-
-        async with get_session() as session:
-            gs_result = await session.execute(select(GameSession).where(GameSession.room_code == room_code))
-            gs = gs_result.scalar_one_or_none()
-            if not gs:
+        async with _db_lock(room_code), get_session() as session:
+            gs_id = await _game_session_id(session, room_code)
+            if gs_id is None:
                 return
-            hand_result = await session.execute(
-                select(HandRecord).where(
-                    HandRecord.game_session_id == gs.id,
-                    HandRecord.hand_number == state.hand_number,
-                )
-            )
-            hand = hand_result.scalar_one_or_none()
-            if not hand:
-                hand = HandRecord(
-                    game_session_id=gs.id,
-                    hand_number=state.hand_number,
-                    community_cards=[],
-                    pot_total=0,
-                )
-                session.add(hand)
-                await session.flush()
-
+            hand = await _hand_record(session, gs_id, hand_number)
             session.add(ActionRecord(
                 hand_record_id=hand.id,
-                player_display_name=player.display_name,
-                stage=state.stage.value,
+                player_display_name=name,
+                stage=stage,
                 action_type=action,
                 amount=amount,
             ))
     except Exception:
-        pass
+        logger.exception("Failed to save action")
 
 
-async def persist_hand_result(room_code: str, room: Room, result: dict) -> None:
+async def persist_hand_result(room_code: str, room: Room, hand_number: int, result: dict) -> None:
     try:
         from db.database import get_session
-        from db.models import GameSession, HandRecord, PlayerHandRecord
-        from sqlalchemy import select
+        from db.models import PlayerHandRecord
 
-        state = room.state
-        if not state:
-            return
-
-        async with get_session() as session:
-            gs_result = await session.execute(select(GameSession).where(GameSession.room_code == room_code))
-            gs = gs_result.scalar_one_or_none()
-            if not gs:
+        async with _db_lock(room_code), get_session() as session:
+            gs_id = await _game_session_id(session, room_code)
+            if gs_id is None:
                 return
-
-            pot_total = sum(p["amount"] for p in result.get("winners", []))
-            hand = HandRecord(
-                game_session_id=gs.id,
-                hand_number=state.hand_number,
-                community_cards=[c.to_dict() for c in state.community_cards],
-                pot_total=pot_total,
-                ended_at=datetime.now(UTC),
-            )
-            session.add(hand)
-            await session.flush()
-
-            chips_delta = result.get("chips_delta", {})
-            # hole_cards_snapshot is captured before _reset_for_next_hand clears them
-            hole_cards_snapshot = result.get("hole_cards_snapshot", {})
-            for p in room.players:
-                winnings = chips_delta.get(p.id, 0)
-                result_str = "won" if winnings > 0 else "lost"
-                session.add(PlayerHandRecord(
-                    hand_record_id=hand.id,
-                    display_name=p.display_name,
-                    seat=p.seat_position,
-                    hole_cards=hole_cards_snapshot.get(p.id, []),
-                    chips_start=p.chips - winnings,
-                    chips_end=p.chips,
-                    result=result_str,
-                    winnings=winnings,
-                ))
+            hand = await _hand_record(session, gs_id, hand_number)
+            hand.community_cards = result["community_cards"]
+            hand.pot_total = sum(w["amount"] for w in result["winners"])
+            hand.ended_at = datetime.now(UTC)
+            for record in result["player_records"]:
+                session.add(PlayerHandRecord(hand_record_id=hand.id, **record))
     except Exception:
-        pass
+        logger.exception("Failed to save hand result")
 
 
 async def persist_chat(room_code: str, room: Room, sender_name: str, message: str, is_system: bool) -> None:
+    hand_num = room.state.hand_number if room.state else None
     try:
         from db.database import get_session
-        from db.models import GameSession, ChatMessage
-        from sqlalchemy import select
+        from db.models import ChatMessage
 
-        async with get_session() as session:
-            gs_result = await session.execute(select(GameSession).where(GameSession.room_code == room_code))
-            gs = gs_result.scalar_one_or_none()
-            if gs:
-                hand_num = room.state.hand_number if room.state else None
+        async with _db_lock(room_code), get_session() as session:
+            gs_id = await _game_session_id(session, room_code)
+            if gs_id is not None:
                 session.add(ChatMessage(
-                    game_session_id=gs.id,
+                    game_session_id=gs_id,
                     hand_number=hand_num,
                     sender_name=sender_name,
                     message=message,
                     is_system=is_system,
                 ))
     except Exception:
-        pass
+        logger.exception("Failed to save chat message")
